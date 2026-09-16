@@ -77,6 +77,21 @@ const DashboardPage = ({ user, onLogout }) => {
     // creating a new one. Holds the case detail from /api/cases/{id}.
     const [appendTarget, setAppendTarget] = useState(null);
 
+    // Radiopaedia refuses to create a case once the account is at its draft limit. The server
+    // checks again on submit; this is only so the user is told before building the whole case.
+    // Null means unknown (or no limit), and never blocks.
+    const [draftQuota, setDraftQuota] = useState(null);
+    const quotaBlocks = !appendTarget && draftQuota?.atCapacity === true;
+
+    useEffect(() => {
+        let cancelled = false;
+        fetch('/api/auth/quota')
+            .then(res => (res.ok ? res.json() : null))
+            .then(data => { if (!cancelled) setDraftQuota(data); })
+            .catch(() => { /* unknown quota must not block submission */ });
+        return () => { cancelled = true; };
+    }, [viewMode]);
+
     // Anonymisation details drawer (shared across the case)
     const [anonDrawerOpen, setAnonDrawerOpen] = useState(false);
 
@@ -607,6 +622,12 @@ const DashboardPage = ({ user, onLogout }) => {
             return;
         }
 
+        if (quotaBlocks) {
+            alert(`You have ${draftQuota.current} of your ${draftQuota.maximum} draft cases on Radiopaedia. `
+                + "Publish or delete a draft there, then submit this case again.");
+            return;
+        }
+
         const payload = buildSubmissionPayload();
 
         if (!payload) {
@@ -1039,6 +1060,14 @@ const DashboardPage = ({ user, onLogout }) => {
                             </div>
                         )}
 
+                        {quotaBlocks && (
+                            <div className="rounded-lg border border-red-300 bg-red-50 p-4 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
+                                <span className="font-bold">Draft case limit reached.</span>{' '}
+                                You have {draftQuota.current} of your {draftQuota.maximum} draft cases on Radiopaedia.
+                                Publish or delete a draft there, then reload this page to submit.
+                            </div>
+                        )}
+
                         <div className="flex justify-end gap-4 pt-4 pb-12">
                             <button
                                 onClick={handleDiscard}
@@ -1049,7 +1078,7 @@ const DashboardPage = ({ user, onLogout }) => {
                             </button>
                             <button
                                 onClick={handleSubmit}
-                                disabled={isSubmitting}
+                                disabled={isSubmitting || quotaBlocks}
                                 className="px-8 py-4 bg-indigo-600 text-white text-lg font-bold rounded shadow-xl hover:bg-indigo-700 focus:ring-4 focus:ring-indigo-500/50 transition-all transform hover:-translate-y-0.5 disabled:bg-indigo-400 disabled:cursor-not-allowed disabled:shadow-none disabled:transform-none disabled:hover:translate-y-0"
                             >
                                 {isSubmitting ? (

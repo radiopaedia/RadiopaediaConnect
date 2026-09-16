@@ -31,6 +31,56 @@ namespace RadiopaediaConnect.Services
             _httpClient.Timeout = TimeSpan.FromMinutes(10);
         }
 
+        /// <summary>
+        /// Builds an exception message that keeps whatever Radiopaedia said in the response body.
+        /// The body carries the only actionable part ("You have too many draft cases", a validation
+        /// list), and the message ends up on DraftCases.ErrorMessage where the submitting user can
+        /// read it. Without it they see a bare "Unprocessable Entity" and have to ask an admin to
+        /// open the logs, which is where the body was already being written.
+        /// </summary>
+        private static string ApiError(string what, HttpResponseMessage response, string body)
+        {
+            var detail = ExtractDetail(body);
+            var status = $"{(int)response.StatusCode} {response.ReasonPhrase}";
+            return string.IsNullOrEmpty(detail) ? $"{what}: {status}" : $"{what}: {status} - {detail}";
+        }
+
+        /// <summary>
+        /// Pulls the human-readable part out of an error body: the "message"/"error"/"errors" field
+        /// when it is JSON, otherwise the raw text. Truncated so an HTML error page cannot flood the
+        /// case record.
+        /// </summary>
+        private static string ExtractDetail(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return string.Empty;
+
+            var detail = body.Trim();
+            try
+            {
+                using var doc = JsonDocument.Parse(detail);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var field in new[] { "message", "error", "errors" })
+                    {
+                        if (doc.RootElement.TryGetProperty(field, out var value))
+                        {
+                            detail = value.ValueKind == JsonValueKind.String
+                                ? value.GetString() ?? string.Empty
+                                : value.ToString();
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Not JSON (an HTML error page, a proxy message). Keep the raw text.
+            }
+
+            detail = detail.ReplaceLineEndings(" ").Trim();
+            return detail.Length > 500 ? detail.Substring(0, 500) + "..." : detail;
+        }
+
         public async Task<string> CreateCaseAsync(DraftCase draft, string username)
         {
             var token = await _authService.GetValidAccessTokenAsync(username);
@@ -74,7 +124,7 @@ namespace RadiopaediaConnect.Services
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogError("[API] Create Case Failed: {StatusCode} - {Response}", response.StatusCode, respString);
-                throw new HttpRequestException($"Radiopaedia API Error: {response.ReasonPhrase}");
+                throw new HttpRequestException(ApiError("Radiopaedia API error creating case", response, respString));
             }
 
             using var doc = JsonDocument.Parse(respString);
@@ -114,7 +164,7 @@ namespace RadiopaediaConnect.Services
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogError("[API] Create Study Failed: {Response}", respString);
-                throw new HttpRequestException($"Radiopaedia API Error: {response.ReasonPhrase}");
+                throw new HttpRequestException(ApiError("Radiopaedia API error creating study", response, respString));
             }
 
             using var doc = JsonDocument.Parse(respString);
@@ -156,7 +206,7 @@ namespace RadiopaediaConnect.Services
             {
                 var err = await response.Content.ReadAsStringAsync();
                 _logger.LogError("[API] Upload Failed: {Error}", err);
-                throw new Exception($"Zip Upload Failed: {response.StatusCode}");
+                throw new Exception(ApiError("Zip upload failed", response, err));
             }
 
             _logger.LogInformation("[API] Zip upload successful for Case {CaseId} / Study {StudyId}", caseId, studyId);
@@ -221,7 +271,7 @@ namespace RadiopaediaConnect.Services
             if (!initResponse.IsSuccessStatusCode)
             {
                 _logger.LogError("[API] direct_s3_uploads failed: {Body}", initBody);
-                throw new Exception($"S3 upload URL request failed: {initResponse.StatusCode}");
+                throw new Exception(ApiError("S3 upload URL request failed", initResponse, initBody));
             }
 
             using var initDoc = JsonDocument.Parse(initBody);
@@ -284,7 +334,7 @@ namespace RadiopaediaConnect.Services
                         {
                             var s3Err = await s3Response.Content.ReadAsStringAsync();
                             _logger.LogError("[API] S3 PUT failed for {File}: {Body}", fileName, s3Err);
-                            throw new Exception($"S3 PUT failed for {fileName}: {s3Response.StatusCode}");
+                            throw new Exception(ApiError($"S3 PUT failed for {fileName}", s3Response, s3Err));
                         }
                     }
                     finally
@@ -329,7 +379,7 @@ namespace RadiopaediaConnect.Services
             if (!attachResponse.IsSuccessStatusCode)
             {
                 _logger.LogError("[API] Attach to study failed: {Body}", attachBody);
-                throw new Exception($"Attach DICOM series to study failed: {attachResponse.StatusCode}");
+                throw new Exception(ApiError("Attach DICOM series to study failed", attachResponse, attachBody));
             }
 
             _logger.LogInformation(
@@ -415,8 +465,7 @@ namespace RadiopaediaConnect.Services
                 {
                     _logger.LogError("[API] List cases failed (page {Page}): {Status} - {Body}",
                         page, (int)response.StatusCode, body);
-                    throw new HttpRequestException(
-                        $"Radiopaedia API error listing cases: {(int)response.StatusCode} {response.ReasonPhrase}");
+                    throw new HttpRequestException(ApiError("Radiopaedia API error listing cases", response, body));
                 }
 
                 var pageItems = JsonSerializer.Deserialize<List<RadiopaediaCaseSummary>>(body)
@@ -445,6 +494,17 @@ namespace RadiopaediaConnect.Services
             return cases;
         }
 
+        /// <summary>
+        /// Reads one quota number. Radiopaedia sends JSON null for a user with no limit, and
+        /// GetInt32() throws on null, so anything that is not a number reads as "no limit".
+        /// </summary>
+        private static int? ReadCount(JsonElement quotas, string field)
+        {
+            return quotas.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number
+                ? value.GetInt32()
+                : null;
+        }
+
         public async Task<UserQuotaDto?> GetUserQuotaAsync(string username)
         {
             var token = await _authService.GetValidAccessTokenAsync(username);
@@ -469,8 +529,8 @@ namespace RadiopaediaConnect.Services
             {
                 return new UserQuotaDto
                 {
-                    Current = quotas.TryGetProperty("draft_case_count", out var current) ? current.GetInt32() : 0,
-                    Maximum = quotas.TryGetProperty("allowed_draft_cases", out var maximum) ? maximum.GetInt32() : 0
+                    Current = ReadCount(quotas, "draft_case_count"),
+                    Maximum = ReadCount(quotas, "allowed_draft_cases")
                 };
             }
 
@@ -480,7 +540,8 @@ namespace RadiopaediaConnect.Services
 
     public class UserQuotaDto
     {
-        public int Current { get; set; }
-        public int Maximum { get; set; }
+        /// <summary>Null means Radiopaedia reported no number, which for a limit means unlimited.</summary>
+        public int? Current { get; set; }
+        public int? Maximum { get; set; }
     }
 }

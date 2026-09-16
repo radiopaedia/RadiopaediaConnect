@@ -17,10 +17,12 @@ namespace RadiopaediaConnect.Controllers
     public class AuthController : ControllerBase
     {
         private readonly RadiopaediaApiClient _apiClient;
+        private readonly ILogger<AuthController> _logger;
 
-        public AuthController(RadiopaediaApiClient apiClient)
+        public AuthController(RadiopaediaApiClient apiClient, ILogger<AuthController> logger)
         {
             _apiClient = apiClient;
+            _logger = logger;
         }
 
         [HttpGet("login")]
@@ -61,17 +63,22 @@ namespace RadiopaediaConnect.Controllers
             try
             {
                 var quota = await _apiClient.GetUserQuotaAsync(username);
-                if (quota == null)
-                {
-                    return Ok(new { current = 0, maximum = 0 });
-                }
 
-                return Ok(new { current = quota.Current, maximum = quota.Maximum });
+                // Nulls are not zeros here: a null limit is an unlimited account, and a quota we
+                // could not read is unknown. Reporting either as 0 once showed "0/0" to a user
+                // with no limit at all, so the UI is given the nulls and decides what to say.
+                return Ok(new
+                {
+                    current = quota?.Current,
+                    maximum = quota?.Maximum,
+                    atCapacity = quota?.Current is int used && quota?.Maximum is int cap && used >= cap
+                });
             }
-            catch
+            catch (Exception ex)
             {
-                // Return default values if quota fetch fails
-                return Ok(new { current = 0, maximum = 0 });
+                // A quota we cannot read must not block submission, so report it as unknown.
+                _logger.LogWarning(ex, "[API] Could not read the draft quota for {Username}", username);
+                return Ok(new { current = (int?)null, maximum = (int?)null, atCapacity = false });
             }
         }
 

@@ -506,6 +506,31 @@ namespace RadiopaediaConnect.Controllers
             if (request.Studies.Count == 0)
                 return BadRequest("Case must contain at least one study.");
 
+            // Radiopaedia refuses to create a case once the account is at its draft limit, and
+            // that refusal lands deep in the async pipeline where the user only sees a failed
+            // case and an email. Checking here turns it into an immediate, readable refusal.
+            // An unreadable quota is not a refusal: the upload is still allowed to try.
+            try
+            {
+                var quota = await _radiopaediaApiClient.GetUserQuotaAsync(username);
+                if (quota?.Current is int used && quota?.Maximum is int cap && used >= cap)
+                {
+                    _logger.LogInformation(
+                        "Submission by {Username} refused: {Used} of {Cap} draft cases used.", username, used, cap);
+
+                    return Conflict(new
+                    {
+                        message = $"You have {used} of your {cap} draft cases on Radiopaedia. "
+                                + "Publish or delete a draft there, then submit this case again.",
+                        draftQuota = new { current = used, maximum = cap }
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not check the draft quota for {Username}; allowing the submission.", username);
+            }
+
             try
             {
                 _logger.LogInformation($"Received Case Submission from {username}: '{request.Title}'");

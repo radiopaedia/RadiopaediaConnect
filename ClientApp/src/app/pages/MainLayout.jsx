@@ -170,8 +170,8 @@ const MainLayout = ({ children, user, onLogout, settingsStatus }) => {
                                                 </svg>
                                                 {quotaLoading ? (
                                                     <span className="text-slate-400">Loading...</span>
-                                                ) : quota ? (
-                                                    <span>Draft Case Quota: <span className="font-medium text-slate-700 dark:text-slate-300">{quota.current}/{quota.maximum}</span></span>
+                                                ) : quota && quota.current !== null ? (
+                                                    <span>Draft Case Quota: <span className={`font-medium ${quota.atCapacity ? 'text-red-600 dark:text-red-400' : 'text-slate-700 dark:text-slate-300'}`}>{quota.maximum === null ? `${quota.current} (no limit)` : `${quota.current}/${quota.maximum}`}</span></span>
                                                 ) : (
                                                     <span className="text-slate-400">{'\u2014'}</span>
                                                 )}

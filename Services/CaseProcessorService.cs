@@ -1,4 +1,4 @@
-using FellowOakDicom;
+﻿using FellowOakDicom;
 using FellowOakDicom.Imaging;
 using RadiopaediaConnect.Data;
 using RadiopaediaConnect.Models;
@@ -52,6 +52,8 @@ namespace RadiopaediaConnect.Services
             await _repository.UpdateCaseStatusAsync(caseId, "Processing");
 
             string? rCaseId = null;
+            // Hoisted out of the try so the failure notification can name the case owner.
+            string username = "unknown_user";
 
             // Every scratch folder for this run lives under the case, so two cases holding the
             // same series can never stage into the same place.
@@ -63,7 +65,7 @@ namespace RadiopaediaConnect.Services
                 if (fullCase == null) throw new Exception($"DraftCase {caseId} not found in database.");
 
                 var draftEntity = await _repository.GetDraftCaseAsync(caseId);
-                string username = draftEntity?.Username ?? "unknown_user";
+                username = draftEntity?.Username ?? "unknown_user";
 
                 // Reuse the Radiopaedia case when it already exists (append / retry);
                 // otherwise create it. Same pattern per study and per series below, so
@@ -179,8 +181,8 @@ namespace RadiopaediaConnect.Services
                 _logger.LogError(ex, "[PIPELINE] FAILED! Case {CaseId}: {Message}", caseId, ex.Message);
                 await _repository.UpdateCaseStatusAsync(caseId, "Failed", rCaseId, ex.Message);
                 await _notificationService.SendAsync(
-                    $"Pipeline failed: Case {caseId}",
-                    $"Case ID: {caseId}\nRadiopaedia Case ID: {rCaseId ?? "not created"}\nError: {ex.Message}\n\n{ex.StackTrace}");
+                    $"Pipeline failed for {username}: Case {caseId}",
+                    $"User: {username}\nCase ID: {caseId}\nRadiopaedia Case ID: {rCaseId ?? "not created"}\nError: {ex.Message}\n\n{ex.StackTrace}");
                 throw;
             }
             finally

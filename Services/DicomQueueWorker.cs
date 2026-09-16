@@ -129,6 +129,10 @@ namespace RadiopaediaConnect.Services
                 return;
             }
 
+            // Read before the upload runs: a failure notification that cannot name the owner
+            // is what made a batch of one user's failures look like another user's.
+            var owner = (await repository.GetDraftCaseAsync(caseId))?.Username ?? "unknown_user";
+
             try
             {
                 await processor.ProcessCaseAsync(caseId);
@@ -141,8 +145,8 @@ namespace RadiopaediaConnect.Services
                 _logger.LogError(ex, "[Upload Worker] Failed to process case {CaseId}", caseId);
                 await repository.CompleteJobAsync(job.Id, false, ex.Message);
                 await _notificationService.SendAsync(
-                    $"Upload failed: Case {caseId}",
-                    $"Case: {caseId}\nJob: {job.Id}\nError: {ex.Message}\n\n{ex.StackTrace}",
+                    $"Upload failed for {owner}: Case {caseId}",
+                    $"User: {owner}\nCase: {caseId}\nJob: {job.Id}\nError: {ex.Message}\n\n{ex.StackTrace}",
                     job.Id.ToString());
             }
         }
