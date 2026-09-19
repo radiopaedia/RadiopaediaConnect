@@ -127,6 +127,11 @@ namespace RadiopaediaConnect.Data
             EnsureColumnExists(conn, "DraftCaseSeries", "SubSeriesLabel", "TEXT");
             EnsureColumnExists(conn, "DraftCaseSeries", "SopInstanceUidsJson", "TEXT");
 
+            // Case-level upload format for a case saved to finish later (Status 'Saved'). Each
+            // series row only records whether it was forced to PNG, so without this the user's
+            // own DICOM/PNG choice would be lost on resume. NULL on every submitted case.
+            EnsureColumnExists(conn, "DraftCases", "UploadMethod", "TEXT");
+
             // Backfill: series belonging to cases completed before this column existed
             // were all uploaded, so mark them to prevent re-upload on append.
             conn.Execute(@"

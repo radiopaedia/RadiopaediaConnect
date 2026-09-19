@@ -3,6 +3,11 @@ import CaseDetailDrawer from '../CaseDetailDrawer';
 import CaseLogsDrawer from './CaseLogsDrawer';
 
 const STATUS_CONFIG = {
+    Saved: {
+        color: 'bg-slate-100 text-slate-800 border-slate-300 dark:bg-slate-700 dark:text-slate-200 dark:border-slate-600',
+        icon: <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z" /></svg>,
+        label: 'Saved',
+    },
     Queued: {
         color: 'bg-yellow-100 text-yellow-800 border-yellow-200',
         icon: <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>,
@@ -62,16 +67,19 @@ const formatDate = (dateString, dateOnly = false) => {
  * Shared cases table used by both MyCasesPage and AllCasesTab.
  *
  * Props:
- *   cases          – array of case objects
- *   loading        – boolean
- *   error          – string | null
- *   onRefresh      – () => void
- *   showUserColumn – show the "User" column (admin view)
- *   adminMode      – use admin endpoints for detail / logs drawers
- *   actions        – optional ReactNode rendered after the Refresh button (e.g. "Add New Case")
- *   loadingMessage – override the loading text
- *   onAddToCase    – optional (caseObj) => void; shows an "Add imaging" action on completed cases
+ *   cases          - array of case objects
+ *   loading        - boolean
+ *   error          - string | null
+ *   onRefresh      - () => void
+ *   showUserColumn - show the "User" column (admin view)
+ *   adminMode      - use admin endpoints for detail / logs drawers
+ *   actions        - optional ReactNode rendered after the Refresh button (e.g. "Add New Case")
+ *   loadingMessage - override the loading text
+ *   onAddToCase    - optional (caseObj) => void; shows an "Add imaging" action on completed cases
  *                    that are still drafts on Radiopaedia (or whose remote status is unknown)
+ *   onResume       - optional (caseObj) => void; shows "Continue" on saved cases. Only the owner's
+ *                    view passes it, since only the owner can reopen one. Delete comes with it.
+ *   initialStatusFilter - optional summary-card filter to open with, e.g. 'Saved'
  *
  * Retrying a failed upload is handled here rather than by the caller, so both the user and the
  * admin view get it from the one place; adminMode only picks which endpoint is used.
@@ -86,9 +94,11 @@ const CasesTable = ({
     actions = null,
     loadingMessage = 'Loading cases...',
     onAddToCase = null,
+    onResume = null,
+    initialStatusFilter = null,
 }) => {
     const [searchQuery, setSearchQuery] = useState('');
-    const [statusFilter, setStatusFilter] = useState(null);
+    const [statusFilter, setStatusFilter] = useState(initialStatusFilter);
 
     const [detailOpen, setDetailOpen] = useState(false);
     const [selectedCaseId, setSelectedCaseId] = useState(null);
@@ -123,12 +133,33 @@ const CasesTable = ({
         }
     };
 
+    const [deletingId, setDeletingId] = useState(null);
+
+    // Only a saved case can be deleted here. Anything submitted is upload history.
+    const handleDeleteSaved = async (c) => {
+        if (!window.confirm(`Delete the saved case "${c.title || 'Untitled Case'}"? This cannot be undone.`)) return;
+        setDeletingId(c.id);
+        setRetryNotice(null);
+        try {
+            const res = await fetch(`/api/cases/${c.id}/saved`, { method: 'DELETE' });
+            const data = await res.json().catch(() => null);
+            if (!res.ok) throw new Error(data?.message || 'Could not delete this saved case.');
+            onRefresh?.();
+        } catch (err) {
+            setRetryNotice({ type: 'error', text: `${c.title || 'Case'}: ${err.message}` });
+        } finally {
+            setDeletingId(null);
+        }
+    };
+
+    const savedCount = cases.filter(c => c.status === 'Saved').length;
     const completedCount = cases.filter(c => c.status === 'Completed').length;
     const pendingCount  = cases.filter(c => c.status === 'Queued' || c.status === 'Processing').length;
     const failedCount   = cases.filter(c => c.status === 'Failed').length;
 
     const filteredCases = useMemo(() => {
         return cases.filter(c => {
+            if (statusFilter === 'Saved' && c.status !== 'Saved') return false;
             if (statusFilter === 'Completed' && c.status !== 'Completed') return false;
             if (statusFilter === 'Pending' && c.status !== 'Queued' && c.status !== 'Processing') return false;
             if (statusFilter === 'Failed' && c.status !== 'Failed') return false;
@@ -190,9 +221,10 @@ const CasesTable = ({
 
             {/* Summary cards */}
             {!loading && !error && cases.length > 0 && (
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+                <div className="grid grid-cols-2 md:grid-cols-5 gap-3 mb-4">
                     {[
                         { label: 'Total', count: cases.length, filter: null, activeClass: 'border-indigo-500 ring-2 ring-indigo-500/20', inactiveClass: 'border-slate-200 dark:border-slate-700', countClass: 'text-slate-900 dark:text-white' },
+                        { label: 'Saved',     count: savedCount,     filter: 'Saved',     dot: 'bg-slate-500',  activeClass: 'border-slate-500 ring-2 ring-slate-500/20',   inactiveClass: 'border-slate-300 dark:border-slate-600',   countClass: 'text-slate-700 dark:text-slate-300' },
                         { label: 'Completed', count: completedCount, filter: 'Completed', dot: 'bg-green-500', activeClass: 'border-green-500 ring-2 ring-green-500/20', inactiveClass: 'border-green-200 dark:border-green-800', countClass: 'text-green-600 dark:text-green-400' },
                         { label: 'Pending',   count: pendingCount,   filter: 'Pending',   dot: 'bg-yellow-500', activeClass: 'border-yellow-500 ring-2 ring-yellow-500/20', inactiveClass: 'border-yellow-200 dark:border-yellow-800', countClass: 'text-yellow-600 dark:text-yellow-400' },
                         { label: 'Failed',    count: failedCount,    filter: 'Failed',    dot: 'bg-red-500',    activeClass: 'border-red-500 ring-2 ring-red-500/20',       inactiveClass: 'border-red-200 dark:border-red-800',       countClass: 'text-red-600 dark:text-red-400' },
@@ -327,6 +359,7 @@ const CasesTable = ({
                                         !!c.radiopaediaCaseId && !!c.remoteStatus && c.remoteStatus !== 'draft';
                                     const showRetry = c.status === 'Failed';
                                     const retrying = retryingId === c.id;
+                                    const isSaved = c.status === 'Saved';
                                     return (
                                         <tr key={c.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
                                             {showUserColumn && (
@@ -410,6 +443,30 @@ const CasesTable = ({
                                                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                                                             </svg>
                                                             {retrying ? 'Retrying...' : 'Retry Upload'}
+                                                        </button>
+                                                    )}
+                                                    {onResume && isSaved && (
+                                                        <button
+                                                            onClick={() => onResume(c)}
+                                                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded-lg hover:bg-indigo-700 transition-colors"
+                                                            title="Reopen this case where you left it"
+                                                        >
+                                                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                                                            </svg>
+                                                            Continue
+                                                        </button>
+                                                    )}
+                                                    {onResume && isSaved && (
+                                                        <button
+                                                            onClick={() => handleDeleteSaved(c)}
+                                                            disabled={deletingId === c.id}
+                                                            className="p-1.5 rounded-md text-slate-400 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors disabled:opacity-40"
+                                                            title="Delete this saved case"
+                                                        >
+                                                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                                            </svg>
                                                         </button>
                                                     )}
                                                     {onAddToCase && canAddImaging && (

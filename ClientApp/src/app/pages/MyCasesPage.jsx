@@ -1,11 +1,13 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router';
+import { useNavigate, useLocation } from 'react-router';
 import MainLayout from './MainLayout';
 import LoginPage from './LoginPage';
 import CasesTable from './components/CasesTable';
 
 const MyCasesPage = () => {
     const navigate = useNavigate();
+    // Set when the landing page sent the user here because they have saved cases waiting.
+    const initialStatusFilter = useLocation().state?.statusFilter ?? null;
     const [user, setUser] = useState(null);
     const [authLoading, setAuthLoading] = useState(true);
     const [cases, setCases] = useState([]);
@@ -147,6 +149,8 @@ const MyCasesPage = () => {
                     loadingMessage="Loading your cases..."
                     actions={toolbarActions}
                     onAddToCase={(c) => navigate(`/?appendTo=${c.id}`)}
+                    onResume={(c) => navigate(`/?resume=${c.id}`)}
+                    initialStatusFilter={initialStatusFilter}
                 />
             </div>
         </MainLayout>

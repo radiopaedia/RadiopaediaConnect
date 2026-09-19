@@ -7,6 +7,8 @@ const DuplicatePatientWarningModal = ({
     onContinue,
     onViewCase,
     onAddToCase,
+    onResumeCase,
+    currentUsername,
     existingCases = [],
     patientName,
     patientId
@@ -25,7 +27,8 @@ const DuplicatePatientWarningModal = ({
             'Queued': 'bg-yellow-100 text-yellow-800',
             'Processing': 'bg-blue-100 text-blue-800',
             'Completed': 'bg-green-100 text-green-800',
-            'Failed': 'bg-red-100 text-red-800'
+            'Failed': 'bg-red-100 text-red-800',
+            'Saved': 'bg-slate-100 text-slate-800'
         };
         return configs[status] || configs['Queued'];
     };
@@ -102,26 +105,40 @@ const DuplicatePatientWarningModal = ({
                                 {/* Existing Cases List */}
                                 <div className="px-6 py-4 max-h-64 overflow-y-auto">
                                     <p className="text-sm text-slate-600 dark:text-slate-400 mb-3">
-                                        Click on a case to view its details:
+                                        Click one of your own cases to view its details:
                                     </p>
                                     <div className="space-y-2">
                                         {existingCases.map((caseItem) => {
-                                            const canAddTo = onAddToCase && caseItem.status === 'Completed' && caseItem.radiopaediaCaseId;
+                                            // Every action here goes through endpoints that only return the caller's own
+                                            // cases, so on anyone else's case they all fail. Another user's case is shown
+                                            // only as a heads-up, with their name, so the user knows who to ask.
+                                            const isMine = (caseItem.username || '').toLowerCase() === (currentUsername || '').toLowerCase();
+                                            const canAddTo = isMine && onAddToCase && caseItem.status === 'Completed' && caseItem.radiopaediaCaseId;
+                                            const canResume = isMine && onResumeCase && caseItem.status === 'Saved';
+                                            const openProps = isMine ? {
+                                                role: 'button',
+                                                tabIndex: 0,
+                                                onClick: () => onViewCase(caseItem.id),
+                                                onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') onViewCase(caseItem.id); }
+                                            } : {};
                                             return (
                                                 <div
                                                     key={caseItem.id}
-                                                    role="button"
-                                                    tabIndex={0}
-                                                    onClick={() => onViewCase(caseItem.id)}
-                                                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onViewCase(caseItem.id); }}
-                                                    className="w-full text-left p-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors group cursor-pointer"
+                                                    {...openProps}
+                                                    className={`w-full text-left p-3 rounded-lg border border-slate-200 dark:border-slate-700 transition-colors group ${isMine ? 'hover:bg-slate-50 dark:hover:bg-slate-700/50 cursor-pointer' : 'bg-slate-50/50 dark:bg-slate-900/20'}`}
                                                 >
                                                     <div className="flex items-start justify-between">
                                                         <div className="flex-1 min-w-0">
-                                                            <div className="font-medium text-slate-900 dark:text-white truncate group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
+                                                            <div className={`font-medium text-slate-900 dark:text-white truncate ${isMine ? 'group-hover:text-indigo-600 dark:group-hover:text-indigo-400' : ''}`}>
                                                                 {caseItem.title || 'Untitled Case'}
                                                             </div>
                                                             <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2">
+                                                                {!isMine && (
+                                                                    <>
+                                                                        <span className="font-medium text-slate-700 dark:text-slate-300">by {caseItem.username || 'another user'}</span>
+                                                                        <span>{'\u00B7'}</span>
+                                                                    </>
+                                                                )}
                                                                 <span>{formatDate(caseItem.createdAt)}</span>
                                                                 {caseItem.age && (
                                                                     <>
@@ -135,9 +152,11 @@ const DuplicatePatientWarningModal = ({
                                                             <span className={`px-2 py-0.5 text-xs font-medium rounded-full ${getStatusBadge(caseItem.status)}`}>
                                                                 {caseItem.status}
                                                             </span>
-                                                            <svg className="w-4 h-4 text-slate-400 group-hover:text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7" />
-                                                            </svg>
+                                                            {isMine && (
+                                                                <svg className="w-4 h-4 text-slate-400 group-hover:text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5l7 7-7 7" />
+                                                                </svg>
+                                                            )}
                                                         </div>
                                                     </div>
                                                     {canAddTo && (
@@ -149,6 +168,17 @@ const DuplicatePatientWarningModal = ({
                                                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 4v16m8-8H4" />
                                                             </svg>
                                                             Add imaging to this case
+                                                        </button>
+                                                    )}
+                                                    {canResume && (
+                                                        <button
+                                                            onClick={(e) => { e.stopPropagation(); onResumeCase(caseItem); }}
+                                                            className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-indigo-600 text-white text-xs font-semibold rounded-lg hover:bg-indigo-700 transition-colors"
+                                                        >
+                                                            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                                                            </svg>
+                                                            Continue this saved case
                                                         </button>
                                                     )}
                                                 </div>

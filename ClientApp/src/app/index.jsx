@@ -4,6 +4,33 @@ import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import AdminPasswordModal from './pages/AdminPasswordModal';
 
+// Module scope, not state: it survives client-side navigation back to "/" but resets on a full
+// page load, which is what the return from the OAuth sign-in is. So a user with saved cases is
+// sent to them once per sign-in, and can still get to the search page afterwards.
+let landingChecked = false;
+
+const shouldOpenSavedCases = async () => {
+    if (landingChecked) return false;
+    landingChecked = true;
+
+    const params = new URLSearchParams(window.location.search);
+    // Launched for a specific study: ?accession= is kept in localStorage across the sign-in,
+    // and the search page picks it up. That request wins over any saved work.
+    if (params.get('accession') || localStorage.getItem('rp_auto_accession')) return false;
+    // Links from My Cases already say where they are going.
+    if (params.get('appendTo') || params.get('resume')) return false;
+
+    try {
+        const res = await fetch('/api/cases/my-cases');
+        if (!res.ok) return false;
+        const cases = await res.json();
+        return cases.some(c => c.status === 'Saved');
+    } catch {
+        // Not knowing is no reason to keep the user from the search page.
+        return false;
+    }
+};
+
 const HomePage = () => {
     const navigate = useNavigate();
     const [user, setUser] = useState(null);
@@ -47,9 +74,13 @@ const HomePage = () => {
                 if (res.ok) return res.json();
                 return null;
             })
-            .then((data) => {
+            .then(async (data) => {
                 if (data) {
                     setUser({ name: data.username, ...data });
+                    // Still on the loading screen here, so the search page never flashes up first.
+                    if (await shouldOpenSavedCases()) {
+                        navigate('/my-cases', { state: { statusFilter: 'Saved' } });
+                    }
                 } else {
                     setUser(null);
                 }
@@ -59,7 +90,7 @@ const HomePage = () => {
                 setUser(null);
             })
             .finally(() => setLoading(false));
-    }, []);
+    }, [navigate]);
 
     const handleLogout = async () => {
         try {

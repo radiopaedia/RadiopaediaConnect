@@ -544,11 +544,83 @@ namespace RadiopaediaConnect.Controllers
                     Message = "Case queued for processing."
                 });
             }
+            catch (KeyNotFoundException)
+            {
+                return Conflict(new { message = SavedCaseGoneMessage });
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to submit case.");
                 return StatusCode(500, "Internal server error during case submission.");
             }
+        }
+
+        private const string SavedCaseGoneMessage =
+            "This saved case no longer exists or has already been submitted. Check My Cases.";
+
+        /// <summary>
+        /// Saves the case being built so the user can finish it later from My Cases. Nothing is
+        /// queued and nothing is sent to Radiopaedia, so none of submit's checks apply: unfinished
+        /// work is exactly what this is for. Saving a reopened draft replaces it in place.
+        /// </summary>
+        [HttpPost("save")]
+        public async Task<IActionResult> SaveCase([FromBody] SubmitCaseDto request)
+        {
+            var username = User.FindFirst("urn:radiopaedia:username")?.Value;
+            if (string.IsNullOrEmpty(username))
+                return Unauthorized("User session invalid. Please log in again.");
+
+            try
+            {
+                var caseId = await _repository.SaveDraftCaseAsync(request, username, queue: false);
+                _logger.LogInformation("Case {CaseId} saved as a draft by {Username}.", caseId, username);
+                return Ok(new { caseId, message = "Case saved. You can reopen it from My Cases." });
+            }
+            catch (KeyNotFoundException)
+            {
+                return Conflict(new { message = SavedCaseGoneMessage });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to save case for {Username}.", username);
+                return StatusCode(500, new { message = "Could not save the case." });
+            }
+        }
+
+        /// <summary>
+        /// The full editable state of one of the user's saved drafts, in the same shape the
+        /// client submits, so the draft view can be rebuilt exactly as it was left.
+        /// </summary>
+        [HttpGet("{caseId:guid}/saved")]
+        public async Task<IActionResult> GetSavedCase(Guid caseId)
+        {
+            var username = User.FindFirst("urn:radiopaedia:username")?.Value;
+            if (string.IsNullOrEmpty(username))
+                return Unauthorized("User session invalid. Please log in again.");
+
+            var draft = await _repository.GetDraftCaseAsync(caseId);
+            if (draft == null
+                || !string.Equals(draft.Username, username, StringComparison.OrdinalIgnoreCase)
+                || draft.Status != "Saved")
+            {
+                return NotFound(new { message = SavedCaseGoneMessage });
+            }
+
+            return Ok(await _repository.GetFullDraftCaseAsync(caseId));
+        }
+
+        [HttpDelete("{caseId:guid}/saved")]
+        public async Task<IActionResult> DeleteSavedCase(Guid caseId)
+        {
+            var username = User.FindFirst("urn:radiopaedia:username")?.Value;
+            if (string.IsNullOrEmpty(username))
+                return Unauthorized("User session invalid. Please log in again.");
+
+            if (!await _repository.DeleteSavedCaseAsync(caseId, username))
+                return NotFound(new { message = SavedCaseGoneMessage });
+
+            _logger.LogInformation("Saved case {CaseId} deleted by {Username}.", caseId, username);
+            return Ok(new { message = "Saved case deleted." });
         }
     }
 }

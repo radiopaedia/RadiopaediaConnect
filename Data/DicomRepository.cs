@@ -68,10 +68,16 @@ namespace RadiopaediaConnect.Data
                 Age = draft.Age,
                 Sex = draft.Sex,
                 CaseDiscussion = draft.CaseDiscussion,
+                PatientName = draft.PatientName ?? string.Empty,
+                PatientId = draft.PatientId ?? string.Empty,
+                PatientDob = draft.PatientDob,
+                UploadMethod = draft.UploadMethod,
                 Studies = new List<SubmitCaseStudyDto>()
             };
 
-            var studies = await conn.QueryAsync("SELECT * FROM DraftCaseStudies WHERE DraftCaseId = @Id", new { Id = caseId });
+            // Row order is the order the user arranged the studies and series in. SQLite does
+            // not promise rowid order without ORDER BY, and a resumed draft must come back as left.
+            var studies = await conn.QueryAsync("SELECT * FROM DraftCaseStudies WHERE DraftCaseId = @Id ORDER BY Id", new { Id = caseId });
 
             foreach (var s in studies)
             {
@@ -85,7 +91,7 @@ namespace RadiopaediaConnect.Data
                     Series = new List<SubmitCaseSeriesDto>()
                 };
 
-                var seriesRecords = await conn.QueryAsync("SELECT * FROM DraftCaseSeries WHERE DraftCaseStudyId = @StudyId", new { StudyId = (long)s.Id });
+                var seriesRecords = await conn.QueryAsync("SELECT * FROM DraftCaseSeries WHERE DraftCaseStudyId = @StudyId ORDER BY Id", new { StudyId = (long)s.Id });
 
                 foreach (var ser in seriesRecords)
                 {
@@ -120,7 +126,18 @@ namespace RadiopaediaConnect.Data
             return result;
         }
 
-        public async Task<Guid> SaveDraftCaseAsync(SubmitCaseDto payload, string username)
+        /// <summary>
+        /// Writes a case with its studies and series. queue=true queues it for upload, as a
+        /// submission always has; queue=false stores it as a 'Saved' draft the user can reopen
+        /// from My Cases, with no job, so nothing is sent until they submit it.
+        ///
+        /// When the payload carries SavedCaseId, that draft is replaced in place rather than a
+        /// new case written, so saving again or submitting a reopened draft never leaves a stale
+        /// copy behind. Only the owner's draft, and only while it is still 'Saved', can be
+        /// replaced; the check runs inside the transaction, so a double-clicked submit cannot
+        /// queue the same draft twice. Anything else throws KeyNotFoundException.
+        /// </summary>
+        public async Task<Guid> SaveDraftCaseAsync(SubmitCaseDto payload, string username, bool queue = true)
         {
             using var conn = GetConnection();
             conn.Open();
@@ -128,20 +145,8 @@ namespace RadiopaediaConnect.Data
 
             try
             {
-                var caseId = Guid.NewGuid();
-
-                var sqlCase = @"
-                    INSERT INTO DraftCases (
-                        Id, Username, Title, Presentation, System, Age, Sex, 
-                        DiagnosticCertainty, CaseDiscussion, CreatedAt, Status,
-                        PatientName, PatientId, PatientDob
-                    ) VALUES (
-                        @Id, @Username, @Title, @Presentation, @System, @Age, @Sex, 
-                        @DiagnosticCertainty, @CaseDiscussion, @CreatedAt, @Status,
-                        @PatientName, @PatientId, @PatientDob
-                    )";
-
-                await conn.ExecuteAsync(sqlCase, new
+                var caseId = payload.SavedCaseId ?? Guid.NewGuid();
+                var fields = new
                 {
                     Id = caseId,
                     Username = username,
@@ -153,11 +158,42 @@ namespace RadiopaediaConnect.Data
                     payload.DiagnosticCertainty,
                     payload.CaseDiscussion,
                     CreatedAt = DateTime.UtcNow,
-                    Status = "Queued",
+                    Status = queue ? "Queued" : "Saved",
                     payload.PatientName,
                     payload.PatientId,
-                    payload.PatientDob
-                }, trans);
+                    payload.PatientDob,
+                    UploadMethod = queue ? null : payload.UploadMethod
+                };
+
+                if (payload.SavedCaseId.HasValue)
+                {
+                    var replaced = await conn.ExecuteAsync(@"
+                        UPDATE DraftCases SET
+                            Title = @Title, Presentation = @Presentation, System = @System,
+                            Age = @Age, Sex = @Sex, DiagnosticCertainty = @DiagnosticCertainty,
+                            CaseDiscussion = @CaseDiscussion, Status = @Status,
+                            PatientName = @PatientName, PatientId = @PatientId, PatientDob = @PatientDob,
+                            UploadMethod = @UploadMethod
+                        WHERE Id = @Id AND Username = @Username AND Status = 'Saved'", fields, trans);
+
+                    if (replaced == 0)
+                        throw new KeyNotFoundException($"Saved case {caseId} does not exist or has already been submitted.");
+
+                    await DeleteCaseContentsAsync(conn, trans, caseId);
+                }
+                else
+                {
+                    await conn.ExecuteAsync(@"
+                        INSERT INTO DraftCases (
+                            Id, Username, Title, Presentation, System, Age, Sex,
+                            DiagnosticCertainty, CaseDiscussion, CreatedAt, Status,
+                            PatientName, PatientId, PatientDob, UploadMethod
+                        ) VALUES (
+                            @Id, @Username, @Title, @Presentation, @System, @Age, @Sex,
+                            @DiagnosticCertainty, @CaseDiscussion, @CreatedAt, @Status,
+                            @PatientName, @PatientId, @PatientDob, @UploadMethod
+                        )", fields, trans);
+                }
 
                 foreach (var study in payload.Studies)
                 {
@@ -211,6 +247,12 @@ namespace RadiopaediaConnect.Data
                     }
                 }
 
+                if (!queue)
+                {
+                    trans.Commit();
+                    return caseId;
+                }
+
                 var primaryStudy = payload.Studies.FirstOrDefault();
                 var jobSql = @"
                     INSERT INTO DicomJobs (
@@ -241,6 +283,56 @@ namespace RadiopaediaConnect.Data
                 trans.Rollback();
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Deletes one of the user's saved drafts. Only 'Saved' cases qualify: anything that
+        /// has been submitted is part of the upload history and is never removed from here.
+        /// Returns false when there is no such draft.
+        /// </summary>
+        public async Task<bool> DeleteSavedCaseAsync(Guid caseId, string username)
+        {
+            using var conn = GetConnection();
+            conn.Open();
+            using var trans = conn.BeginTransaction();
+
+            try
+            {
+                var isSavedDraft = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM DraftCases WHERE Id = @Id AND Username = @Username AND Status = 'Saved'",
+                    new { Id = caseId, Username = username }, trans);
+
+                if (isSavedDraft == 0)
+                {
+                    trans.Rollback();
+                    return false;
+                }
+
+                await DeleteCaseContentsAsync(conn, trans, caseId);
+                await conn.ExecuteAsync("DELETE FROM DraftCases WHERE Id = @Id", new { Id = caseId }, trans);
+
+                trans.Commit();
+                return true;
+            }
+            catch
+            {
+                trans.Rollback();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Removes a case's series and studies. Foreign keys are not switched on for these
+        /// connections (no PRAGMA foreign_keys), so the schema's ON DELETE CASCADE does nothing
+        /// and the series have to go before the studies they point at.
+        /// </summary>
+        private static async Task DeleteCaseContentsAsync(IDbConnection conn, IDbTransaction trans, Guid caseId)
+        {
+            await conn.ExecuteAsync(@"
+                DELETE FROM DraftCaseSeries
+                WHERE DraftCaseStudyId IN (SELECT Id FROM DraftCaseStudies WHERE DraftCaseId = @Id)",
+                new { Id = caseId }, trans);
+            await conn.ExecuteAsync("DELETE FROM DraftCaseStudies WHERE DraftCaseId = @Id", new { Id = caseId }, trans);
         }
 
         /// <summary>
@@ -588,22 +680,24 @@ namespace RadiopaediaConnect.Data
             return draft;
         }
 
-        public async Task<IEnumerable<CaseListItemDto>> GetCasesByPatientIdAsync(string patientId)
+        public async Task<IEnumerable<AdminCaseListItemDto>> GetCasesByPatientIdAsync(string patientId)
         {
             if (string.IsNullOrWhiteSpace(patientId))
-                return Enumerable.Empty<CaseListItemDto>();
+                return Enumerable.Empty<AdminCaseListItemDto>();
 
+            // Username is returned so the duplicate warning can offer "Resume" on the viewer's
+            // own saved draft for this patient, rather than letting them start the case again.
             using var conn = GetConnection();
             var sql = @"
-                SELECT 
-                    Id, Title, Presentation, Age, Sex, Status, 
+                SELECT
+                    Id, Username, Title, Presentation, Age, Sex, Status,
                     CreatedAt, RadiopaediaCaseId, ErrorMessage,
                     PatientName, PatientId, PatientDob
-                FROM DraftCases 
-                WHERE PatientId = @PatientId 
+                FROM DraftCases
+                WHERE PatientId = @PatientId
                 ORDER BY CreatedAt DESC";
 
-            return await conn.QueryAsync<CaseListItemDto>(sql, new { PatientId = patientId });
+            return await conn.QueryAsync<AdminCaseListItemDto>(sql, new { PatientId = patientId });
         }
 
         /// <summary>

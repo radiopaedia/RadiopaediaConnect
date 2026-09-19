@@ -69,6 +69,12 @@ const DashboardPage = ({ user, onLogout }) => {
     const [isSubmitting, setIsSubmitting] = useState(false);
     const submitInFlight = useRef(false);
 
+    // Set once the case has been saved, or when a saved case is reopened from My Cases. Saving
+    // again, or submitting, then replaces that saved case instead of creating another one.
+    const [savedCaseId, setSavedCaseId] = useState(null);
+    const [isSaving, setIsSaving] = useState(false);
+    const [saveNotice, setSaveNotice] = useState(null);
+
     // Global upload format for this case — 'dicom' (native, anonymised) or 'png' (pixel-only).
     // Individual series may still be forced to 'png' by constraints (redactions, multiframe culling).
     const [uploadMethod, setUploadMethod] = useState('dicom');
@@ -144,16 +150,125 @@ const DashboardPage = ({ user, onLogout }) => {
         dragOverItem.current = null;
     };
 
-    // Entry point for "add to existing case" — e.g. /?appendTo={caseId} from My Cases
+    // Entry points from My Cases: /?appendTo={caseId} adds imaging to a completed case,
+    // /?resume={caseId} reopens a saved case where the user left it.
     useEffect(() => {
         const params = new URLSearchParams(window.location.search);
         const appendTo = params.get('appendTo');
-        if (appendTo) {
+        const resume = params.get('resume');
+        if (appendTo || resume) {
             window.history.replaceState({}, '', '/');
-            enterAppendMode(appendTo);
+            if (appendTo) enterAppendMode(appendTo);
+            else enterResumeMode(resume);
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
+
+    // Reopens a saved case. The patient's studies are fetched from PACS again, the same way
+    // append mode does it, and the saved details, findings and series picks are laid back on
+    // top, with the saved studies first in the order the user left them.
+    const enterResumeMode = async (caseId) => {
+        setIsInitializingDraft(true);
+        try {
+            const res = await fetch(`/api/cases/${caseId}/saved`);
+            const saved = await res.json().catch(() => null);
+            if (!res.ok) throw new Error(saved?.message || 'Could not open this saved case.');
+
+            const nodeName = saved.studies?.[0]?.remoteNodeName;
+            if (!saved.patientId || !nodeName) {
+                throw new Error('This saved case has no patient or PACS node recorded, so its studies cannot be located.');
+            }
+
+            const response = await fetch('/api/dicom/studies', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    patientId: saved.patientId,
+                    remoteNodeName: nodeName,
+                    patientName: '',
+                    accessionNumber: ''
+                })
+            });
+            if (!response.ok) throw new Error('Failed to retrieve patient studies from PACS');
+
+            const results = await response.json();
+            const related = results.map(study => ({ ...study, remoteNodeName: nodeName }));
+            related.sort((a, b) => new Date(b.studyDate) - new Date(a.studyDate));
+
+            const savedUids = saved.studies.map(s => s.studyinstanceuid);
+            const ordered = [
+                ...savedUids.map(uid => related.find(s => s.studyInstanceUid === uid)).filter(Boolean),
+                ...related.filter(s => !savedUids.includes(s.studyInstanceUid))
+            ];
+            const missing = savedUids.filter(uid => !related.some(s => s.studyInstanceUid === uid));
+
+            // Selection entries are keyed the way SeriesPicker keys them: the series UID, or
+            // "<uid>::<part>" for one part of a split series.
+            const restored = {};
+            for (const study of saved.studies) {
+                if (missing.includes(study.studyinstanceuid)) continue;
+                const selection = {};
+                for (const se of study.series) {
+                    const key = se.subseriesKey ? `${se.seriesinstanceuid}::${se.subseriesKey}` : se.seriesinstanceuid;
+                    selection[key] = {
+                        seriesInstanceUid: se.seriesinstanceuid,
+                        subseriesKey: se.subseriesKey ?? null,
+                        subseriesLabel: se.subseriesLabel ?? null,
+                        sopInstanceUids: se.sopInstanceUids ?? [],
+                        start: se.start,
+                        end: se.end,
+                        step: se.step,
+                        total: Math.floor((se.end - se.start) / Math.max(1, se.step)) + 1,
+                        redactions: se.redactions ?? [],
+                        // kept so the case can be saved or submitted without reopening every study
+                        seriesDescription: se.seriesdescription,
+                        modality: se.modality,
+                        ...(se.uploadMethod === 'png' ? { uploadMethod: 'png' } : {})
+                    };
+                }
+                restored[study.studyinstanceuid] = { findings: study.findings || '', seriesSelection: selection };
+            }
+
+            setPatientInfo({
+                name: (saved.patientName || '').replace('^', ', '),
+                id: saved.patientId,
+                dob: saved.patientDob,
+                sex: ordered[0]?.patientSex || saved.sex
+            });
+            setCaseData({
+                title: saved.title || '',
+                presentation: saved.presentation || '',
+                system: Object.keys(SYSTEM_MAP).find(name => SYSTEM_MAP[name] === saved.system) || '',
+                age: saved.age || '',
+                sex: saved.sex || '',
+                diagnostic_certainty: saved.diagnostic_certainty > 0 ? String(saved.diagnostic_certainty) : ''
+            });
+            setCaseDiscussion(saved.body || '');
+            setUploadMethod(saved.uploadMethod || 'dicom');
+            setDraftContent(restored);
+            setPatientStudies(ordered);
+            setSavedCaseId(caseId);
+            setSaveNotice(null);
+            setErrors({});
+            setViewMode('draft');
+
+            const first = ordered.find(s => restored[s.studyInstanceUid]) || ordered[0];
+            if (first) {
+                initStudyInDraft(first);
+                setActiveStudyUid(first.studyInstanceUid);
+                fetchSeriesForStudy(first);
+            }
+
+            if (missing.length > 0) {
+                alert(`${missing.length} saved ${missing.length === 1 ? 'study was' : 'studies were'} not found on PACS and ${missing.length === 1 ? 'has' : 'have'} been left out.`);
+            }
+        } catch (error) {
+            console.error(error);
+            alert('Error opening saved case: ' + error.message);
+        } finally {
+            setIsInitializingDraft(false);
+        }
+    };
 
     // Loads an existing completed case and opens the draft view in append mode:
     // same study/series pickers, but submission adds to the case on Radiopaedia.
@@ -263,6 +378,8 @@ const DashboardPage = ({ user, onLogout }) => {
         setUploadMethod('dicom');
         setAnonDrawerOpen(false);
         setAppendTarget(null);
+        setSavedCaseId(null);
+        setSaveNotice(null);
 
         setViewMode('search');
     };
@@ -488,10 +605,72 @@ const DashboardPage = ({ user, onLogout }) => {
     };
 
     const handleDiscard = () => {
-        if (window.confirm("Are you sure you want to discard this draft?")) {
+        const message = savedCaseId
+            ? 'Leave this case? Changes since your last save will be lost. The saved copy stays in My Cases.'
+            : 'Are you sure you want to discard this draft?';
+        if (window.confirm(message)) {
             resetToSearch();
         }
     };
+
+    // One series entry in the shape the server stores. A submission sends the upload method
+    // that will actually be used; a saved case keeps only whether the series was forced to
+    // PNG, so the case-level choice (saved separately) still applies when it is reopened.
+    const toSeriesPayload = (studyUid, entryKey, sData, forSubmit) => {
+        // A split series contributes several entries whose keys are "<uid>::<part>",
+        // so the source series UID comes from the entry itself, not the key.
+        const sUid = sData.seriesInstanceUid || entryKey;
+        const originalSeries = loadedSeriesData[studyUid]?.find(s => s.seriesInstanceUid === sUid);
+        // sData.uploadMethod === 'png' means this series was force-flagged
+        // (redactions applied, or multiframe culling).
+        const forcedPng = sData.uploadMethod === 'png';
+        return {
+            seriesinstanceuid: sUid,
+            // A reopened saved case carries these on the entry, since its studies may not be reopened.
+            seriesdescription: originalSeries?.seriesDescription || sData.seriesDescription || '',
+            modality: originalSeries?.modality || sData.modality || '',
+            subseriesKey: sData.subseriesKey ?? null,
+            subseriesLabel: sData.subseriesLabel ?? null,
+            sopInstanceUids: sData.sopInstanceUids ?? [],
+            start: sData.start,
+            end: sData.end,
+            step: sData.step,
+            redactions: sData.redactions || [],
+            uploadMethod: forcedPng ? 'png' : (forSubmit ? uploadMethod : 'dicom')
+        };
+    };
+
+    // Everything needed to rebuild the draft view later. Unlike a submission nothing is
+    // required: a study the user opened is kept even with no series picked, since it holds
+    // typed findings and the PACS node the patient's studies are fetched from again.
+    const buildSavePayload = () => ({
+        savedCaseId,
+        title: caseData.title,
+        presentation: caseData.presentation,
+        age: caseData.age,
+        sex: caseData.sex,
+        body: caseDiscussion,
+        system: SYSTEM_MAP[caseData.system] || 0,
+        diagnostic_certainty: Number(caseData.diagnostic_certainty) || 0,
+        patientName: patientInfo?.name || '',
+        patientId: patientInfo?.id || '',
+        patientDob: patientInfo?.dob || null,
+        uploadMethod,
+        studies: patientStudies
+            .filter(study => draftContent[study.studyInstanceUid])
+            .map(study => {
+                const uid = study.studyInstanceUid;
+                const data = draftContent[uid];
+                return {
+                    studyinstanceuid: uid,
+                    modality: study.modality || '',
+                    findings: data.findings || '',
+                    remoteNodeName: study.remoteNodeName,
+                    series: Object.entries(data.seriesSelection || {})
+                        .map(([entryKey, sData]) => toSeriesPayload(uid, entryKey, sData, false))
+                };
+            })
+    });
 
     const buildSubmissionPayload = () => {
         // Iterate patientStudies to preserve the user-defined order
@@ -500,28 +679,8 @@ const DashboardPage = ({ user, onLogout }) => {
             .map(study => {
                 const uid = study.studyInstanceUid;
                 const data = draftContent[uid];
-                const seriesPayload = Object.entries(data.seriesSelection).map(([entryKey, sData]) => {
-                    // A split series contributes several entries whose keys are "<uid>::<part>",
-                    // so the source series UID comes from the entry itself, not the key.
-                    const sUid = sData.seriesInstanceUid || entryKey;
-                    const originalSeries = loadedSeriesData[uid]?.find(s => s.seriesInstanceUid === sUid);
-                    return {
-                        seriesinstanceuid: sUid,
-                        seriesdescription: originalSeries?.seriesDescription || '',
-                        modality: originalSeries?.modality || '',
-                        subseriesKey: sData.subseriesKey ?? null,
-                        subseriesLabel: sData.subseriesLabel ?? null,
-                        sopInstanceUids: sData.sopInstanceUids ?? [],
-                        start: sData.start,
-                        end: sData.end,
-                        step: sData.step,
-                        redactions: sData.redactions || [],
-                        // sData.uploadMethod === 'png' means this series was force-flagged
-                        // (redactions applied, or multiframe culling). Otherwise fall back
-                        // to the global case-level preference.
-                        uploadMethod: sData.uploadMethod === 'png' ? 'png' : uploadMethod
-                    };
-                });
+                const seriesPayload = Object.entries(data.seriesSelection)
+                    .map(([entryKey, sData]) => toSeriesPayload(uid, entryKey, sData, true));
                 return {
                     studyinstanceuid: uid,
                     modality: study.modality,
@@ -548,6 +707,7 @@ const DashboardPage = ({ user, onLogout }) => {
         }
 
         return {
+            savedCaseId,
             title: caseData.title,
             presentation: caseData.presentation,
             age: caseData.age,
@@ -560,6 +720,31 @@ const DashboardPage = ({ user, onLogout }) => {
             patientDob: patientInfo?.dob || null,
             studies: studiesPayload
         };
+    };
+
+    const handleSaveCase = async () => {
+        // Shares the submit guard: saving while a submit is in flight could race it.
+        if (submitInFlight.current) return;
+        submitInFlight.current = true;
+        setIsSaving(true);
+        try {
+            const res = await fetch('/api/cases/save', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(buildSavePayload())
+            });
+            const data = await res.json().catch(() => null);
+            if (!res.ok) throw new Error(data?.message || 'Could not save this case.');
+            setSavedCaseId(data.caseId);
+            const time = new Date().toLocaleTimeString('en-AU', { hour: '2-digit', minute: '2-digit' });
+            setSaveNotice(`Saved at ${time}. You can reopen it any time from My Cases.`);
+        } catch (e) {
+            console.error(e);
+            alert('Save failed: ' + e.message);
+        } finally {
+            submitInFlight.current = false;
+            setIsSaving(false);
+        }
     };
 
     const submitCaseToServer = async (payload) => {
@@ -583,11 +768,22 @@ const DashboardPage = ({ user, onLogout }) => {
                 // explains why in a JSON message.
                 const raw = await res.text();
                 let message = raw;
+                let atQuota = false;
                 try {
                     const parsed = JSON.parse(raw);
                     if (parsed?.message) message = parsed.message;
+                    atQuota = !!parsed?.draftQuota;
                 } catch {
                     // Plain-text error, use it as-is
+                }
+                // The server found the draft limit full (the page's own check can be stale).
+                // Offer to keep the work rather than leave the user to lose it.
+                if (atQuota && !appendTarget) {
+                    if (window.confirm(`${message} Save this case now so you can submit it later from My Cases?`)) {
+                        submitInFlight.current = false;
+                        await handleSaveCase();
+                    }
+                    return;
                 }
                 alert("Submission failed: " + message);
             }
@@ -624,7 +820,7 @@ const DashboardPage = ({ user, onLogout }) => {
 
         if (quotaBlocks) {
             alert(`You have ${draftQuota.current} of your ${draftQuota.maximum} draft cases on Radiopaedia. `
-                + "Publish or delete a draft there, then submit this case again.");
+                + "Use Save Case to keep your work, then submit it from My Cases once a draft is freed.");
             return;
         }
 
@@ -658,6 +854,13 @@ const DashboardPage = ({ user, onLogout }) => {
             await proceedWithDraftInit(pendingDraftStudy);
         }
         setPendingDraftStudy(null);
+    };
+
+    const handleResumeExistingCase = async (caseItem) => {
+        setShowDuplicateWarning(false);
+        setPendingDraftStudy(null);
+        setExistingPatientCases([]);
+        await enterResumeMode(caseItem.id);
     };
 
     const handleAddToExistingCase = async (caseItem) => {
@@ -1063,22 +1266,27 @@ const DashboardPage = ({ user, onLogout }) => {
                         {quotaBlocks && (
                             <div className="rounded-lg border border-red-300 bg-red-50 p-4 text-sm text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200">
                                 <span className="font-bold">Draft case limit reached.</span>{' '}
-                                You have {draftQuota.current} of your {draftQuota.maximum} draft cases on Radiopaedia.
-                                Publish or delete a draft there, then reload this page to submit.
+                                You have {draftQuota.current} of your {draftQuota.maximum} draft cases on Radiopaedia, so this
+                                case cannot be submitted yet. Use Save Case to keep your work, publish or delete a draft on
+                                Radiopaedia, then reopen this case from My Cases and submit it.
                             </div>
+                        )}
+
+                        {saveNotice && (
+                            <div className="text-right text-sm text-emerald-700 dark:text-emerald-400">{saveNotice}</div>
                         )}
 
                         <div className="flex justify-end gap-4 pt-4 pb-12">
                             <button
                                 onClick={handleDiscard}
-                                disabled={isSubmitting}
+                                disabled={isSubmitting || isSaving}
                                 className="px-6 py-4 bg-slate-200 text-slate-700 text-lg font-medium rounded shadow hover:bg-slate-300 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                             >
                                 Discard
                             </button>
                             <button
                                 onClick={handleSubmit}
-                                disabled={isSubmitting || quotaBlocks}
+                                disabled={isSubmitting || isSaving || quotaBlocks}
                                 className="px-8 py-4 bg-indigo-600 text-white text-lg font-bold rounded shadow-xl hover:bg-indigo-700 focus:ring-4 focus:ring-indigo-500/50 transition-all transform hover:-translate-y-0.5 disabled:bg-indigo-400 disabled:cursor-not-allowed disabled:shadow-none disabled:transform-none disabled:hover:translate-y-0"
                             >
                                 {isSubmitting ? (
@@ -1093,6 +1301,17 @@ const DashboardPage = ({ user, onLogout }) => {
                                     appendTarget ? 'Upload Additional Studies to Case' : 'Upload Anonymised Draft Case'
                                 )}
                             </button>
+                            {/* Adding imaging to a completed case is a different record, so it has nothing to save into. */}
+                            {!appendTarget && (
+                                <button
+                                    onClick={handleSaveCase}
+                                    disabled={isSubmitting || isSaving}
+                                    className="px-6 py-4 bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-600 text-lg font-medium rounded shadow hover:bg-indigo-50 dark:hover:bg-slate-700 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                                    title="Keep this case as it is and finish it later from My Cases. Nothing is uploaded."
+                                >
+                                    {isSaving ? 'Saving...' : 'Save Case'}
+                                </button>
+                            )}
                         </div>
                     </div>
                 )}
@@ -1105,6 +1324,8 @@ const DashboardPage = ({ user, onLogout }) => {
                 onContinue={handleDuplicateWarningContinue}
                 onViewCase={handleViewExistingCase}
                 onAddToCase={handleAddToExistingCase}
+                onResumeCase={handleResumeExistingCase}
+                currentUsername={user?.username ?? user?.name}
                 existingCases={existingPatientCases}
                 patientName={pendingDraftStudy?.patientName?.replace('^', ', ')}
                 patientId={pendingDraftStudy?.patientId}

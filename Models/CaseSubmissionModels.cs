@@ -23,6 +23,20 @@ namespace RadiopaediaConnect.Models
         public string CaseDiscussion { get; set; } = string.Empty;
 
         public List<SubmitCaseStudyDto> Studies { get; set; } = new();
+
+        /// <summary>
+        /// Set when this payload comes from a saved draft the user reopened. Saving again or
+        /// submitting then replaces that draft in place instead of leaving a stale copy behind.
+        /// </summary>
+        [JsonPropertyName("savedCaseId")]
+        public Guid? SavedCaseId { get; set; }
+
+        /// <summary>
+        /// The case-level DICOM/PNG choice. Only kept for saved drafts; a submitted case records
+        /// the effective method on each series instead.
+        /// </summary>
+        [JsonPropertyName("uploadMethod")]
+        public string? UploadMethod { get; set; }
     }
 
     public class SubmitCaseStudyDto
@@ -182,6 +196,7 @@ namespace RadiopaediaConnect.Models
         public string Status { get; set; }
         public string? RadiopaediaCaseId { get; set; }
         public string? ErrorMessage { get; set; }
+        public string? UploadMethod { get; set; }
 
         // Patient demographics
         public string? PatientName { get; set; }
