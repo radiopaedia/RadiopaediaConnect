@@ -295,6 +295,8 @@ namespace RadiopaediaConnect.Services
                     End = window.Value.End,
                     Step = window.Value.Step,
                     Redactions = series.Redactions,
+                    Window = series.Window,
+                    Crop = series.Crop,
                     UploadMethod = series.UploadMethod,
                     RowId = series.RowId,
                     IsUploaded = series.IsUploaded
@@ -425,6 +427,15 @@ namespace RadiopaediaConnect.Services
                         $"but {stagedCount} were staged. Refusing to upload a partial series; check the " +
                         $"[Anon] Skipped warnings above.");
 
+                // Make the window chosen in the viewer the files' default window
+                if (series.Window != null)
+                {
+                    await DicomWindowWriter.ApplyAsync(anonPaths, series.Window);
+                    _logger.LogInformation(
+                        "[PIPELINE] Series {SeriesUid}: set window W {Width} L {Center} in the DICOM headers",
+                        series.LogName, series.Window.Width, series.Window.Center);
+                }
+
                 _logger.LogInformation("[PIPELINE] Uploading {Count} anonymised DICOM file(s) for Series {SeriesUid}",
                     anonPaths.Count, series.LogName);
                 await _apiClient.UploadDicomSeriesAsync(rCaseId, rStudyId, anonPaths, username);
@@ -479,7 +490,7 @@ namespace RadiopaediaConnect.Services
                 await ProcessDicomFrameWithImageSharpAsync(
                     frame.FilePath, frame.FrameIndex,
                     Path.Combine(outputPath, pngName),
-                    series.Redactions);
+                    series.Redactions, series.Window, series.Crop);
             }
 
             _logger.LogInformation("[PIPELINE] Series {SeriesUid}: rendered {Count} PNG frame(s)",
@@ -559,7 +570,7 @@ namespace RadiopaediaConnect.Services
                 await ProcessDicomFrameWithImageSharpAsync(
                     frame.FilePath, frame.FrameIndex,
                     Path.Combine(outputPath, pngName),
-                    seriesDto.Redactions);
+                    seriesDto.Redactions, seriesDto.Window, seriesDto.Crop);
             }
 
             _logger.LogInformation("[PIPELINE] Series {SeriesUid}: rendered {Count} PNG frame(s)",
@@ -569,10 +580,19 @@ namespace RadiopaediaConnect.Services
         }
 
         private async Task ProcessDicomFrameWithImageSharpAsync(
-            string dicomFile, int frameIndex, string outputPath, List<RedactionZoneDto> redactions)
+            string dicomFile, int frameIndex, string outputPath, List<RedactionZoneDto> redactions,
+            WindowSettingsDto? window = null, RedactionZoneDto? crop = null)
         {
             var file = await DicomFile.OpenAsync(dicomFile);
             var dicomImage = new DicomImage(file.Dataset);
+
+            // Apply the window chosen in the viewer; without one fo-dicom uses the header's.
+            // Width must be positive; colour images have no window and ignore it.
+            if (window != null && window.Width >= 1)
+            {
+                dicomImage.WindowCenter = window.Center;
+                dicomImage.WindowWidth = window.Width;
+            }
             using (var image = dicomImage.RenderImage(frameIndex).AsSharpImage())
             {
                 image.ProcessPixelRows(accessor =>
@@ -600,6 +620,19 @@ namespace RadiopaediaConnect.Services
                         }
                     }
                 });
+
+                // Crop after redacting: both boxes are in original image coordinates, so neither
+                // has to be adjusted. Clamped to this frame, in case frame sizes differ.
+                if (crop != null)
+                {
+                    int cx = Math.Clamp((int)Math.Round(crop.X), 0, image.Width - 1);
+                    int cy = Math.Clamp((int)Math.Round(crop.Y), 0, image.Height - 1);
+                    int cw = Math.Clamp((int)Math.Round(crop.X + crop.W), cx + 1, image.Width) - cx;
+                    int ch = Math.Clamp((int)Math.Round(crop.Y + crop.H), cy + 1, image.Height) - cy;
+                    if (cw < image.Width || ch < image.Height)
+                        image.Mutate(ctx => ctx.Crop(new Rectangle(cx, cy, cw, ch)));
+                }
+
                 await image.SaveAsPngAsync(outputPath);
             }
         }
